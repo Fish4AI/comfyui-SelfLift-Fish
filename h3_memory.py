@@ -7,7 +7,7 @@ import comfy.model_prefetch
 
 
 def trim_workspace_cache(device):
-    """Release unused PyTorch scratch before a streamed model prediction.
+    """Release unused PyTorch scratch before another workload needs it.
 
     Preview/upscaler allocations can coexist with DynamicVRAM graph pages and
     weight storage that are not represented in PyTorch's reserved-byte count.
@@ -45,6 +45,7 @@ def release_stage_workspace(device):
     scratch under cudaMallocAsync. Native graph cleanup synchronizes pending
     work and releases graph-owned scratch, without unloading model weights or
     clearing the sparse attention statistics allocated outside that graph.
+    Retire the old plan before allocating the upscaler's workspace.
 
     Only call between sampling stages, after the model has returned its
     independent outputs. Never retire a graph while a forward is active.

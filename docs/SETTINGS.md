@@ -61,8 +61,14 @@ ComfyUI so existing connections are preserved.
   even when coverage 0 skips that route.
 - Global stream requires ComfyUI native H3 sparse patches (SLA or sol-attn).
   VSA is explicitly not adapted. Global can use the native dense path.
-- Global-context chunking does not support arbitrary attention overrides,
-  including TST, and the sampler rejects `noise_mask` with memory saving on.
+- Global-context chunking supports the native attention configurations above.
+- Audio references add one joint audio-video evaluation at the resolution
+  transition with standard Euler and LCM. Set the transition after the
+  schedule has dropped below sigma 1.
+- A latent noise mask uses the Set Latent Noise Mask convention: 0 preserves
+  the original video latent, and 1 allows generation. Audio continues to be
+  sampled. To combine a mask with high-resolution tiling, select standard LCM
+  from KSamplerSelect and choose Global stream.
 - Standard BF16/FP16/FP32, native TensorWise INT8 and scaled FP8 E4M3 QKV paths
   are supported. This includes the official H3 FL2VA/Ref2VA scaled FP8 checkpoints;
   their input/weight scales are retained across head and token chunks. Other

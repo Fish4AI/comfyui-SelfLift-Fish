@@ -35,7 +35,7 @@ from . import h3_global_tiling
 from . import h3_tst
 from .diagnostics import log_memory
 from .h3_token_guard import corrected_sparse_tokens
-from .h3_memory import release_stage_workspace
+from .h3_memory import release_stage_workspace, trim_workspace_cache
 
 
 class _StageTimer:
@@ -90,13 +90,54 @@ def _pack(streams, nested):
     return streams[0]
 
 
-def _validate_sampling(model_sampling, sampler):
+def _validate_sampling(model_sampling, sampler, allow_lcm=False):
     if not isinstance(model_sampling, comfy.model_sampling.CONST):
         raise ValueError("SelfLift requires a rectified-flow model")
-    if not isinstance(sampler, comfy.samplers.KSAMPLER) or sampler.sampler_function is not comfy.k_diffusion.sampling.sample_euler:
-        raise ValueError("SelfLift requires the standard Euler sampler")
-    if sampler.extra_options.get("s_churn", 0.0) != 0.0:
-        raise ValueError("SelfLift requires Euler with s_churn=0")
+    sampling = comfy.k_diffusion.sampling
+    if isinstance(sampler, comfy.samplers.KSAMPLER):
+        if allow_lcm and sampler.sampler_function is getattr(sampling, "sample_lcm", None):
+            if sampler.extra_options or sampler.inpaint_options:
+                raise ValueError("SelfLift LCM requires the standard lcm from KSamplerSelect")
+            return True
+        if sampler.sampler_function is sampling.sample_euler:
+            if sampler.extra_options.get("s_churn", 0.0) != 0.0:
+                raise ValueError("SelfLift requires Euler with s_churn=0")
+            return False
+    if allow_lcm:
+        raise ValueError("SelfLift H3 requires standard Euler or standard LCM")
+    raise ValueError("SelfLift requires the standard Euler sampler")
+
+
+def _continuous_lcm(sampler, seed, repeat_transition=False):
+    """Use one step-noise generator across both packed sampler shapes."""
+    generator = None
+    transition_rng_state = None
+
+    def sample(model, x, sigmas, **kwargs):
+        nonlocal generator, transition_rng_state
+        remaining_low_draws = 0
+        if generator is None:
+            generator = torch.Generator(device=x.device)
+            generator.manual_seed((seed + int(x.device.type == "cpu")) % (1 << 64))
+            if repeat_transition:
+                remaining_low_draws = len(sigmas) - 1
+        elif transition_rng_state is not None:
+            generator.set_state(transition_rng_state)
+            transition_rng_state = None
+
+        def noise_sampler(_sigma, _sigma_next):
+            nonlocal remaining_low_draws, transition_rng_state
+            if remaining_low_draws:
+                remaining_low_draws -= 1
+                if remaining_low_draws == 0:
+                    # Reference audio re-evaluates this interval at full
+                    # resolution. Its discarded low update must not advance RNG.
+                    transition_rng_state = generator.get_state()
+            return torch.randn(x.shape, dtype=x.dtype, layout=x.layout, device=x.device, generator=generator)
+
+        return sampler.sampler_function(model, x, sigmas, noise_sampler=noise_sampler, **kwargs)
+
+    return comfy.samplers.KSAMPLER(sample)
 
 
 def _validate_schedule(sigmas, transition_step):
@@ -160,8 +201,8 @@ def _validate_latent_input(latent_image):
 def _mask_blend_fn(anchor, mask):
     """post-CFG hook pinning x0 to the clean anchor outside the generate region.
 
-    Exact under Euler: with the unmasked x0 pinned to the original latent each
-    step, the unmasked state tracks original + the step's noise exactly.
+    Both Euler and LCM use the anchored x0 to update the keep-region. LCM
+    re-noises that clean prediction with its own fresh noise at each step.
     """
     def fn(args):
         d = args["denoised"]
@@ -253,15 +294,23 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     if not 0.0 <= w_min <= w_max <= 1.0:
         raise ValueError("SelfLift: weights must satisfy 0 <= w_min <= w_max <= 1")
     noise_mask = _validate_latent_input(latent_image)
-    if highres_tiling and noise_mask is not None:
-        raise ValueError("SelfLift: noise_mask is not compatible with highres_tiling")
-
     model_sampling = model.get_model_object("model_sampling")
-    _validate_sampling(model_sampling, sampler)
-
     streams, nested = _streams(comfy.sample.fix_empty_latent_channels(
         model, latent_image["samples"], latent_image.get("downscale_ratio_spacial", None),
         latent_image.get("downscale_ratio_temporal", None)))
+    video = streams[0].ndim == 5
+    use_lcm = _validate_sampling(model_sampling, sampler, allow_lcm=video and nested)
+    if (highres_tiling and noise_mask is not None
+            and not (use_lcm and highres_tiling_mode == "global_stream")):
+        raise ValueError("SelfLift: high-resolution tiling with a noise mask requires H3 LCM and global_stream")
+    audio_transition_sync = bool(audio_transition_sync and video and len(streams) > 1)
+    resume_index = transition_step - int(audio_transition_sync)
+    if audio_transition_sync and sigmas[resume_index] >= 1:
+        raise ValueError("SelfLift: audio-reference transition must resume below sigma 1; move transition_step later")
+    if use_lcm:
+        sampler = _continuous_lcm(sampler, seed, repeat_transition=audio_transition_sync)
+        logging.info("[SelfLift LCM] standard sampler with continuous step noise across both stages")
+    resume_lcm_after_step = use_lcm and not audio_transition_sync
     hires_base = model_hires if model_hires is not None else model
     if highres_tiling_mode not in ("spatial", "global", "global_ram", "global_stream"):
         raise ValueError("SelfLift: unknown high-resolution tiling mode")
@@ -274,7 +323,6 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         high_model = h3_tiling.tiled_model(hires_base, [tuple(stream.shape) for stream in streams])
     else:
         high_model = hires_base
-    video = streams[0].ndim == 5
     if video:
         b, c, t, H, W = streams[0].shape
     else:
@@ -283,8 +331,6 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     h = max(2, round(H * lowres_scale / 2) * 2)
     w = max(2, round(W * lowres_scale / 2) * 2)
     low_shape = (b, c, t, h, w) if video else (b, c, h, w)
-    audio_transition_sync = bool(audio_transition_sync and video and len(streams) > 1)
-    resume_index = transition_step - int(audio_transition_sync)
     high_steps = sigmas.numel() - 1 - resume_index
     logging.info("[SelfLift plan] low_latent=%s target_latent=%s spatial_lift=(%.4f, %.4f) "
                  "low_nfe=%d high_nfe=%d sigma_prediction=%.8g sigma_resume=%.8g "
@@ -375,9 +421,10 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         step = low_evaluations
         low_evaluations += 1
         if low_evaluations > transition_step:
-            raise RuntimeError("SelfLift: too many low-resolution callbacks for the Euler schedule")
+            raise RuntimeError("SelfLift: too many low-resolution callbacks for the sampling schedule")
         if step == transition_step - 1:
-            transition["state"] = x
+            if not resume_lcm_after_step:
+                transition["state"] = x
             transition["x0"] = x0
         # Preview decoders expect the target grid.  Decode a temporary lifted
         # preview while keeping the sampler state at its true low resolution.
@@ -400,36 +447,52 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
 
     # The final low-resolution prediction supplies the clean endpoint to lift.
     # Reference audio uses a fresh joint prediction after the resolution change;
-    # other inputs retain the original reused Euler interval and NFE count.
+    # other inputs retain the upstream NFE count.
     resolution_scale = (getattr(model.get_model_object("latent_format"), "spacial_downscale_ratio", 1)
                         if video else getattr(model.get_model_object("latent_format"), "spacial_downscale_ratio", 1))
     low_timer = _StageTimer("low_resolution", low_model.load_device, (h, w), resolution_scale)
     log_memory("low_resolution start", low_model.load_device)
-    comfy.samplers.sample(low_model, noise_low, positive_low, negative_low, cfg, low_model.load_device,
-                          sampler, sigmas[:transition_step + 1], low_model.model_options,
-                          latent_image=low_latent, callback=callback_low,
-                          disable_pbar=disable_pbar, seed=seed)
+    low_result = comfy.samplers.sample(
+        low_model, noise_low, positive_low, negative_low, cfg, low_model.load_device,
+        sampler, sigmas[:transition_step + 1], low_model.model_options,
+        latent_image=low_latent, callback=callback_low, disable_pbar=disable_pbar, seed=seed,
+    )
+    low_lcm_streams = _streams(low_result)[0] if resume_lcm_after_step else None
+    del low_result
     if low_evaluations != transition_step:
         raise RuntimeError(f"SelfLift: expected {transition_step} low-resolution callbacks, received {low_evaluations}; check sampler wrappers")
     low_timer.finish()
     log_memory("low_resolution end", model.load_device)
     transition_timer = _StageTimer("transition", model.load_device, (H, W), resolution_scale)
-    low_streams, nested = _streams(transition.pop("state"))
     x0_streams, _ = _streams(transition.pop("x0"))
     sigma_k = sigmas[transition_step - 1]
     sigma_next = sigmas[transition_step]
-    auxiliary_next = ([state.to(device) for state in low_streams[1:]] if audio_transition_sync else
-                      [_euler_step(state.to(device), denoised.to(device), sigma_k, sigma_next)
-                       for state, denoised in zip(low_streams[1:], x0_streams[1:])])
+    if resume_lcm_after_step:
+        # The sampler's returned audio already includes the actual boundary
+        # step's noise and is in the right latent format for re-entry.
+        auxiliary_next = [state.to(device, copy=True) for state in low_lcm_streams[1:]]
+        lcm_same_grid_video = low_lcm_streams[0].to(device) if (h, w) == (H, W) else None
+    else:
+        low_streams, nested = _streams(transition.pop("state"))
+        auxiliary_next = ([state.to(device) for state in low_streams[1:]] if audio_transition_sync else
+                          [_euler_step(state.to(device), denoised.to(device), sigma_k, sigma_next)
+                           for state, denoised in zip(low_streams[1:], x0_streams[1:])])
+        del low_streams
     latent_format = model.get_model_object("latent_format")
     z0_low_vae = latent_format.process_out(x0_streams[0].float()).to(device)
-    del low_latent, noise_low, low_streams, x0_streams, positive_low, negative_low
+    del low_latent, noise_low, low_lcm_streams, x0_streams, positive_low, negative_low
     transition_timer.mark("prepare_endpoint")
     log_memory("transition endpoint_ready", model.load_device)
 
     # Artifact-Aware Consistency Lift (Eqs. 4-9); skip branches the weights discard
     need_pix = rho > 0.0 and w_max > 0.0
     need_lat = not (rho >= 1.0 and w_min >= 1.0 and w_max >= 1.0)
+    if highres_tiling and highres_tiling_mode == "global_stream":
+        # The low-stage graph is finished. The upscaler needs its own
+        # workspace before it can return the high-resolution endpoint.
+        if release_stage_workspace(model.load_device):
+            transition_timer.mark("workspace_reset_before_lift")
+        trim_workspace_cache(model.load_device)
     z_lat_vae, z_pix_vae = selflift.paired_lifts(
         z0_low_vae, vae, (H, W), latent_upsample, latent_lifter,
         need_lat=need_lat, need_pix=need_pix)
@@ -456,24 +519,33 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
 
     # Re-noise the corrected video/image endpoint at the sigma of the reused model
     # evaluation, then complete that Euler interval without another denoiser call.
-    video_noise = comfy.sample.prepare_noise(z0_high, (seed + 1) % (1 << 64),
-                                             latent_image.get("batch_index", None)).to(z0_high)
-    video_state = model_sampling.noise_scaling(sigma_k, video_noise, z0_high)
-    # A low-resolution AV prediction belongs to the old video state. With
-    # reference audio, re-evaluate the lifted/re-noised video AND the original
-    # audio state together at sigma_k before taking this Euler interval.
-    next_streams = ([video_state] if audio_transition_sync else
-                    [_euler_step(video_state, z0_high, sigma_k, sigma_next)]) + auxiliary_next
-    del z0_high, video_noise, video_state, auxiliary_next
     resume_sigma = sigma_k if audio_transition_sync else sigma_next
-    resume_streams = [model_sampling.inverse_noise_scaling(resume_sigma, s) for s in next_streams]
-    resume_latent = model.model.process_latent_out(_pack(resume_streams, nested))
+    if resume_lcm_after_step:
+        if lcm_same_grid_video is None:
+            # The original draw matches the low-resolution pack. Draw fresh
+            # full-resolution video noise without advancing the shared LCM RNG.
+            noise = comfy.sample.prepare_noise(z0_high, seed ^ 0x9E3779B97F4A7C15,
+                                               latent_image.get("batch_index", None)).to(z0_high)
+            state = model_sampling.noise_scaling(sigma_next, noise, z0_high)
+            lcm_same_grid_video = latent_format.process_out(model_sampling.inverse_noise_scaling(sigma_next, state))
+            del noise, state
+        resume_streams = [lcm_same_grid_video] + auxiliary_next
+        resume_latent = _pack(resume_streams, nested)
+        del lcm_same_grid_video
+    else:
+        video_noise = comfy.sample.prepare_noise(z0_high, (seed + 1) % (1 << 64),
+                                                 latent_image.get("batch_index", None)).to(z0_high)
+        video_state = model_sampling.noise_scaling(sigma_k, video_noise, z0_high)
+        # With reference audio, the lifted video and original audio get a
+        # joint high-resolution prediction at sigma_k before this interval.
+        next_streams = ([video_state] if audio_transition_sync else
+                        [_euler_step(video_state, z0_high, sigma_k, sigma_next)]) + auxiliary_next
+        resume_streams = [model_sampling.inverse_noise_scaling(resume_sigma, s) for s in next_streams]
+        resume_latent = model.model.process_latent_out(_pack(resume_streams, nested))
+        del video_noise, video_state, next_streams
     resume_noise = _pack([torch.zeros_like(s) for s in resume_streams], nested)
-    del next_streams, resume_streams
+    del z0_high, auxiliary_next, resume_streams
     transition_timer.mark("renoise")
-    if highres_tiling and highres_tiling_mode == "global_stream":
-        if release_stage_workspace(model.load_device):
-            transition_timer.mark("workspace_reset")
     transition_timer.finish()
     log_memory("transition end / high_resolution start", model.load_device)
 
@@ -484,7 +556,7 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         step = high_evaluations
         high_evaluations += 1
         if high_evaluations > high_steps:
-            raise RuntimeError("SelfLift: too many high-resolution callbacks for the Euler schedule")
+            raise RuntimeError("SelfLift: too many high-resolution callbacks for the sampling schedule")
         result = callback(step + transition_step, x0, x, total_evaluations)
         high_timer.mark(f"step {step + 1}/{high_steps}" + (" (includes setup)" if step == 0 else ""))
         return result
@@ -516,8 +588,8 @@ class SelfLiftH3Sampler:
             "positive": ("CONDITIONING", {"tooltip": "Positive conditioning, including prompts and reference assets."}),
             "negative": ("CONDITIONING", {"tooltip": "Negative conditioning. Whether it is evaluated depends on guidance strength and model patches."}),
             "vae": ("VAE", {"tooltip": "Video VAE used by experimental pixel-anchor correction. Keep this connection for workflow compatibility."}),
-            "latent_image": ("LATENT", {"tooltip": "Target-resolution audio/video latent defining output size and duration. Memory-saving mode does not support noise masks."}),
-            "sampler": ("SAMPLER", {"tooltip": "Standard Euler only. Audio references add one joint high-resolution transition evaluation for stability; other inputs retain the upstream step count."}),
+            "latent_image": ("LATENT", {"tooltip": "Target-resolution audio/video latent defining output size and duration. With a noise mask, use standard LCM plus Global stream, or disable high-resolution tiling."}),
+            "sampler": ("SAMPLER", {"tooltip": "Standard Euler or LCM from KSamplerSelect. Audio references add one joint high-resolution evaluation for both samplers."}),
             "sigmas": ("SIGMAS", {"tooltip": "Noise schedule from the upstream scheduler. Controls total sampling steps and the denoising trajectory."}),
             "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff, "control_after_generate": True, "tooltip": "Random seed. Use the same seed and Fixed seed behavior when comparing settings."}),
             "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 100.0, "step": 0.1, "round": 0.01, "tooltip": "Conditioning guidance strength. Tested value for this setup: 1.0. Higher values may change the look and require negative-conditioning evaluations; this is not a quality level."}),

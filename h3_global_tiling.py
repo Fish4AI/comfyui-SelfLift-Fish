@@ -329,10 +329,12 @@ def _prepared_native_block(block, previous, args, extra):
 
 def _native_forward_reuse(executor, streams, timestep, context, transformer_options,
                           *, base_model_ref, weight_cache_gb, **kwargs):
-    """Keep the native low-stage kernels and patches; scope weight reuse only."""
+    """Keep native low-stage math while managing reference workloads' memory."""
     if not (kwargs.get("minimax_payload") or {}).get("refs"):
         return executor(streams,timestep,context,transformer_options,**kwargs)
+    from .h3_memory import trim_workspace_cache
     from .h3_prepared_weights import weight_cache_budget
+    trim_workspace_cache(streams[0].device)
     network=executor.class_obj
     options=comfy.patcher_extension.copy_nested_dicts(transformer_options)
     dit=options.setdefault("patches_replace",{}).setdefault("dit",{})

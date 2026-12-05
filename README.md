@@ -6,9 +6,7 @@ A memory-saving MiniMax H3 sampler for ComfyUI, built on [facok/comfyui-SelfLift
 
 [中文](README_CN.md) · [Settings](docs/SETTINGS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Credits](NOTICE.md)
 
-**v0.1.2 — Smoother high-resolution sampling:** fixes temporary-memory retention that can cause long stage-two stalls. A tested 10-second, 1664 × 928 workflow completed in **6m 50s**, with all 243 decoded frames and audio identical to the earlier slow run. [Results and test conditions](docs/MEMORY_UPDATE.md).
-
-Includes the [v0.1.1 audio-reference stability improvements and compatibility notes](docs/AUDIO_REFERENCE_UPDATE.md). Existing workflows need no new settings.
+**v0.1.3 — LCM sampling:** select `lcm` in KSamplerSelect for two-stage H3 sampling, including workflows with audio references. Use LCM with Global stream to combine a latent noise mask with high-resolution tiling. Existing Euler workflows need no new settings. [Settings](docs/SETTINGS.md)
 
 ## Highlights
 
@@ -67,7 +65,7 @@ Requires ComfyUI with native MiniMax H3 support; Global stream also needs native
 
 Configure SLA/sol-attn in the upstream **Model Sparse Attention** node. SLA 10% is our tested baseline. Memory saving also helps longer videos at ordinary resolutions; speed gains depend on memory pressure.
 
-**Compatibility:** standard Euler only; standard floating-point, native INT8 and scaled FP8 E4M3 weights supported. VSA is not supported by the global paths. See [Settings](docs/SETTINGS.md) for advanced controls and other patch restrictions.
+**Compatibility:** the H3 node accepts standard Euler and LCM from KSamplerSelect, including workflows with audio references. For a latent noise mask, use LCM with Global stream or turn off high-resolution tiling. The global modes support SLA and sol-attn. See [Settings](docs/SETTINGS.md) for weight formats and advanced controls.
 
 ## Credits
 

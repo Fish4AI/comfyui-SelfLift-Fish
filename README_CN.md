@@ -6,9 +6,7 @@
 
 [English](README.md) · [参数说明](docs/SETTINGS.md) · [实测详情](docs/BENCHMARKS.md) · [来源与致谢](NOTICE.md)
 
-**v0.1.2 高分辨率采样流畅性更新：**修复临时显存滞留引起的第二阶段长时间卡顿。实测 10 秒、1664 × 928 工作流用时 **6 分 50 秒**，243 帧画面及音频解码后与原慢任务完全一致。[实测结果与条件](docs/MEMORY_UPDATE.md)。
-
-包含 [v0.1.1 音频参考稳定性改进及兼容说明](docs/AUDIO_REFERENCE_UPDATE.md)，旧工作流无需增加设置。
+**v0.1.3 新增 LCM 采样。**在 KSamplerSelect 选 `lcm` 即可使用两阶段 H3 采样，也支持音频参考。需要同时使用潜变量噪声遮罩和高分辨率分块时，选择 LCM 搭配 Global stream。现有 Euler 工作流无需新增设置。[参数说明](docs/SETTINGS.md)
 
 ## 能带来什么
 
@@ -67,7 +65,7 @@ RTX 5070 Ti **16 GB 显存** · **128 GB 系统内存** · 原生 INT8 H3 · Eul
 
 在上游官方“模型稀疏注意力”节点设置 SLA/sol-attn，SLA 10% 为本机测试基准。普通分辨率的长视频也可以开启省显存，提速幅度取决于显存压力。
 
-**兼容范围：**仅支持标准 Euler；支持普通浮点、原生 INT8 和 scaled FP8 E4M3 权重。全局路径暂不支持 VSA。其他补丁限制和高级参数见 [参数说明](docs/SETTINGS.md)。
+**兼容范围：**H3 节点支持 KSamplerSelect 的标准 Euler 和 LCM，两者均支持音频参考。使用潜变量噪声遮罩时，可选 LCM 搭配 Global stream，或关闭高分辨率分块。全局模式支持 SLA 和 sol-attn。权重格式和高级设置见 [参数说明](docs/SETTINGS.md)。
 
 ## 来源与致谢
 
