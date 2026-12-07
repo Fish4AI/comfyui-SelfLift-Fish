@@ -65,21 +65,29 @@ ComfyUI so existing connections are preserved.
 - Audio references add one joint audio-video evaluation at the resolution
   transition with standard Euler and LCM. Set the transition after the
   schedule has dropped below sigma 1.
+- Connect reference audio to the upstream H3 conditioning node as usual.
+  For lip sync, connect a recording to **Target audio (lip sync)** and connect
+  the H3 **Audio VAE**. The sampler automatically locks the recording in both
+  stages. With **Target audio (lip sync)** disconnected, it follows the
+  upstream workflow. Send the original audio to the video combiner for export.
+  The recording must fit within the target duration.
 - A latent noise mask uses the Set Latent Noise Mask convention: 0 preserves
   the original video latent, and 1 allows generation. Audio continues to be
   sampled. To combine a mask with high-resolution tiling, select standard LCM
   from KSamplerSelect and choose Global stream.
-- Standard BF16/FP16/FP32, native TensorWise INT8 and scaled FP8 E4M3 QKV paths
-  are supported. This includes the official H3 FL2VA/Ref2VA scaled FP8 checkpoints;
+- Standard BF16/FP16/FP32, native TensorWise INT8, scaled FP8 E4M3 and native
+  W4A8/W6A8 grouped QKV weights in the standard checkpoint layout are supported.
+  This includes the official H3 FL2VA/Ref2VA scaled FP8 checkpoints;
   their input/weight scales are retained across head and token chunks. Other
   quantization layouts/custom transforms may be rejected.
 - Global stream reuses identical input normalization/modulation across head
   groups within the current block call. Native FP8 input quantization can also
-  be reused with its original scale. This temporary cache is capped at 256 MiB,
-  keeps 2 GiB of reported free device memory as headroom, and falls back to
-  recomputation when space is unavailable. It is separate from the weight-cache
-  budget and needs no workflow/UI change. Reference rows and attention scope
-  stay intact; activations are never reused across denoising steps or layers.
+  be reused with its original scale. Eligible BF16 ConvRot INT8 projections
+  on the Comfy Kitchen 0.2.42 CUDA backend cache the integer input and its row scales up
+  to 768 MiB. Other paths retain the 256 MiB cap. Both budgets keep 2 GiB of
+  reported free device memory as headroom. Chunks that do not fit use the
+  native projection. This is separate from the weight cache and requires no
+  workflow settings. Activations are reused only within the current block call.
 - With Global stream enabled, reference-conditioned low-resolution forwards
   also use the selected weight-cache budget and block-local prepared weights.
   Their native attention, projections and MLP kernels are retained. Low-stage

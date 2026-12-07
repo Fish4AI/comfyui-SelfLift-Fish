@@ -6,7 +6,7 @@ A memory-saving MiniMax H3 sampler for ComfyUI, built on [facok/comfyui-SelfLift
 
 [中文](README_CN.md) · [Settings](docs/SETTINGS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Credits](NOTICE.md)
 
-**v0.1.3 — LCM sampling:** select `lcm` in KSamplerSelect for two-stage H3 sampling, including workflows with audio references. Use LCM with Global stream to combine a latent noise mask with high-resolution tiling. Existing Euler workflows need no new settings. [Settings](docs/SETTINGS.md)
+**v0.1.4 — Target audio for lip sync, W4A8/W6A8 support in Global stream, and faster stage 2 on compatible INT8 checkpoints.** [Settings](docs/SETTINGS.md)
 
 ## Highlights
 

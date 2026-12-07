@@ -41,11 +41,13 @@ class BudgetTests(unittest.TestCase):
         device=torch.device('cuda')
         with patch.object(torch.cuda,'mem_get_info',return_value=(8*2**30,16*2**30)) as query:
             self.assertEqual(stream._input_cache_budget(device,900),256*2**20)
+            self.assertEqual(stream._input_cache_budget(device,900,max_mb=768),768*2**20)
             self.assertEqual(stream._input_cache_budget(device,0),0)
             self.assertEqual(stream._input_cache_budget(torch.device('cpu'),256),0)
-            self.assertEqual(query.call_count,1)
+            self.assertEqual(query.call_count,2)
         with patch.object(torch.cuda,'mem_get_info',return_value=(2*2**30+32*2**20,16*2**30)):
             self.assertEqual(stream._input_cache_budget(device,256),32*2**20)
+            self.assertEqual(stream._input_cache_budget(device,768,max_mb=768),32*2**20)
         with patch.object(torch.cuda,'mem_get_info',return_value=(2**30,16*2**30)):
             self.assertEqual(stream._input_cache_budget(device,256),0)
 

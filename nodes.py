@@ -18,6 +18,7 @@ import time
 
 import torch
 
+import comfy.audio
 import comfy.k_diffusion.sampling
 import comfy.model_management
 import comfy.model_patcher
@@ -157,6 +158,35 @@ def _validate_schedule(sigmas, transition_step):
         raise ValueError("SelfLift: the high-resolution starting sigma must be less than 1")
 
 
+def _split_noise_mask(latent_image):
+    mask = latent_image.get("noise_mask")
+    if mask is None or not mask.is_nested:
+        return latent_image, False
+
+    streams, nested = _streams(latent_image["samples"])
+    masks = mask.unbind()
+    if not nested or len(streams) != 2 or streams[0].ndim != 5 or len(masks) != 2:
+        raise ValueError("SelfLift: a nested mask requires one H3 video and one audio stream")
+    video_mask, audio_mask = masks
+    if audio_mask.ndim != streams[1].ndim or any(
+            a not in (1, b) for a, b in zip(audio_mask.shape, streams[1].shape)):
+        raise ValueError("SelfLift: the audio mask must broadcast to the H3 target audio latent")
+    audio_locked = bool((audio_mask == 0).all())
+    if not audio_locked and not bool((audio_mask == 1).all()):
+        raise ValueError("SelfLift: the audio mask must lock or generate the entire target audio")
+    video_input = latent_image.copy()
+    video_input["noise_mask"] = None if bool((video_mask == 1).all()) else video_mask
+    return video_input, audio_locked
+
+
+def _audio_lock_mask(latent):
+    video, audio = latent.unbind()
+    # ComfyUI expands the compact per-stream masks to the actual sampler grids.
+    video_mask = video.new_ones((1, 1, 1, 1, 1))
+    audio_mask = audio.new_zeros((1, 1, 1, 1))
+    return _pack([video_mask, audio_mask], True)
+
+
 def _validate_latent_input(latent_image):
     """Validate the latent template; returns the normalized noise_mask or None.
 
@@ -293,7 +323,8 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         raise ValueError("SelfLift: rho must be between 0 and 1")
     if not 0.0 <= w_min <= w_max <= 1.0:
         raise ValueError("SelfLift: weights must satisfy 0 <= w_min <= w_max <= 1")
-    noise_mask = _validate_latent_input(latent_image)
+    video_input, audio_locked = _split_noise_mask(latent_image)
+    noise_mask = _validate_latent_input(video_input)
     model_sampling = model.get_model_object("model_sampling")
     streams, nested = _streams(comfy.sample.fix_empty_latent_channels(
         model, latent_image["samples"], latent_image.get("downscale_ratio_spacial", None),
@@ -346,6 +377,8 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     if audio_transition_sync:
         logging.info('[SelfLift audio transition] one joint high-resolution evaluation added; total NFE=%d',
                      sigmas.numel())
+    if audio_locked:
+        logging.info("[SelfLift audio lock] keeping the original target audio in both stages")
 
     device = comfy.model_management.intermediate_device()
     source_video = streams[0].to(device)
@@ -455,7 +488,8 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     low_result = comfy.samplers.sample(
         low_model, noise_low, positive_low, negative_low, cfg, low_model.load_device,
         sampler, sigmas[:transition_step + 1], low_model.model_options,
-        latent_image=low_latent, callback=callback_low, disable_pbar=disable_pbar, seed=seed,
+        latent_image=low_latent, denoise_mask=_audio_lock_mask(low_latent) if audio_locked else None,
+        callback=callback_low, disable_pbar=disable_pbar, seed=seed,
     )
     low_lcm_streams = _streams(low_result)[0] if resume_lcm_after_step else None
     del low_result
@@ -543,6 +577,11 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         resume_streams = [model_sampling.inverse_noise_scaling(resume_sigma, s) for s in next_streams]
         resume_latent = model.model.process_latent_out(_pack(resume_streams, nested))
         del video_noise, video_state, next_streams
+    if audio_locked:
+        # The high-stage anchor must be the clean source in VAE format,
+        # never the low-stage sampler state at its last nonzero sigma.
+        resume_video, _ = resume_latent.unbind()
+        resume_latent = _pack([resume_video, audio_streams[0]], True)
     resume_noise = _pack([torch.zeros_like(s) for s in resume_streams], nested)
     del z0_high, auxiliary_next, resume_streams
     transition_timer.mark("renoise")
@@ -566,7 +605,9 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         logging.info("[SelfLift plan] high-resolution tiling mode=%s token_chunk=%d", highres_tiling_mode, highres_token_chunk)
     out = comfy.samplers.sample(high_model, resume_noise, positive, negative, cfg, model.load_device,
                                 sampler, sigmas[resume_index:], high_model.model_options,
-                                latent_image=resume_latent, callback=callback_high,
+                                latent_image=resume_latent,
+                                denoise_mask=_audio_lock_mask(resume_latent) if audio_locked else None,
+                                callback=callback_high,
                                 disable_pbar=disable_pbar, seed=seed)
     del resume_latent, resume_noise
     if high_evaluations != high_steps:
@@ -575,6 +616,9 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     result = latent_image.copy()
     result["samples"] = out.to(device=comfy.model_management.intermediate_device(),
                                 dtype=comfy.model_management.intermediate_dtype())
+    if audio_locked:
+        output_video, _ = result["samples"].unbind()
+        result["samples"] = _pack([output_video, audio_streams[0].to(output_video.device)], True)
     high_timer.finish()
     log_memory("high_resolution end", model.load_device)
     return result
@@ -606,6 +650,10 @@ class SelfLiftH3Sampler:
             "highres_tiling_mode": (["global_stream", "global"], {"default": "global_stream", "tooltip": "Global stream: recommended with native SLA/sol-attn; GPU head groups retain full context. Global: compatibility path, including models without native sparse attention; may use more VRAM. Spatial/RAM options are accepted only for legacy workflows."}),
             "highres_token_chunk": ("INT", {"default": 4096, "min": 128, "max": 16384, "step": 128, "tooltip": "Tokens processed per projection/feed-forward batch; global stream also batches model input and final output projections. This is not a spatial tile, frame count or attention window. Smaller batches usually save intermediate VRAM but add overhead. Tested: 4096 on a 16 GiB GPU. Does not control latent-upscaler temporal windows."}),
             "highres_weight_cache_gb": ("FLOAT", {"default": 4., "min": 0., "max": 64., "step": .5, "tooltip": "Resident model-weight cache budget in GiB, only for global stream with DynamicVRAM. Not total GPU memory or system RAM. Smaller budgets leave more workspace but may increase transfers. Tested: 4 on a 16 GiB GPU. 0 keeps the automatic policy; it does not disable caching."}),
+            # Preserve the previous widget slot for saved workflows. Audio locking now follows the input.
+            "audio_mode": (["reference", "lock_target"], {"default": "reference"}),
+            "target_audio": ("AUDIO", {"lazy": True, "tooltip": "Connect a recording or separated vocals to automatically lock the target timeline for lip sync. Leave this empty for ordinary sampling or upstream audio references."}),
+            "audio_vae": ("VAE", {"lazy": True, "tooltip": "MiniMax H3 audio VAE. Used only when Target audio is connected."}),
         }}
 
     RETURN_TYPES = ("LATENT",)
@@ -614,15 +662,22 @@ class SelfLiftH3Sampler:
 
     @classmethod
     def VALIDATE_INPUTS(cls, highres_tiling_mode="global_stream"):
-        # Only override combo validation for this field. Preserve the meaning
-        # of explicit legacy API/workflow values without advertising them.
+        # Preserve explicit legacy tiling values without advertising them.
         if highres_tiling_mode not in ("global_stream", "global", "spatial", "global_ram"):
             return "SelfLift: unsupported high-resolution tiling mode"
         return True
 
+    def check_lazy_status(self, **inputs):
+        if "target_audio" not in inputs:
+            return []
+        if inputs["target_audio"] is None:
+            return ["target_audio"]
+        return ["audio_vae"] if "audio_vae" in inputs and inputs["audio_vae"] is None else []
+
     def sample(self, model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
                transition_step, lowres_scale, rho, w_min, w_max, upscaler_model, model_hires=None, highres_tiling=False,
-               upscaler_unload=True, highres_tiling_mode="global_stream", highres_token_chunk=4096, highres_weight_cache_gb=4.):
+               upscaler_unload=True, highres_tiling_mode="global_stream", highres_token_chunk=4096,
+               highres_weight_cache_gb=4., audio_mode="reference", target_audio=None, audio_vae=None):
         if rho == 0.0 and upscaler_model == "none":
             raise ValueError(
                 "SelfLift H3: rho=0 with upscaler_model=none disables both SelfLift-zero correction "
@@ -633,6 +688,10 @@ class SelfLiftH3Sampler:
             if rho > 0.0 and w_max > 0.0:
                 logging.warning("SelfLift H3: rho > 0 with an external upscaler is a hybrid experiment; select upscaler_model=none to test the paper's SelfLift-zero direct route")
             lifter = lambda z, hw: h3_upscaler.learned_latent_lift(z, hw, upscaler_model, force_unload=upscaler_unload)
+        if target_audio is not None:
+            if audio_vae is None:
+                raise ValueError("SelfLift H3: connect the H3 Audio VAE when locking Target audio")
+            latent_image = _lock_target_audio(latent_image, target_audio, audio_vae)
         with corrected_sparse_tokens():
             return (progressive_sample(model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
                                        transition_step, lowres_scale, rho, w_min, w_max, "nearest",
@@ -699,14 +758,67 @@ class SelfLiftH3TST:
         return (h3_tst.patch_model(model, tau, log_diagnostics),)
 
 
+def _lock_target_audio(av_latent, audio, audio_vae):
+    """Make a fixed target-audio stream from a recording at time zero."""
+    streams, nested = _streams(av_latent["samples"])
+    if (not nested or len(streams) != 2 or streams[0].ndim != 5
+            or streams[1].ndim != 4 or streams[1].shape[1:3] != (32, 2)):
+        raise ValueError("SelfLift audio lock requires a MiniMax H3 joint video/audio latent")
+    video, target = streams
+    waveform = audio["waveform"]
+    if (waveform.ndim != 3 or waveform.shape[0] not in (1, target.shape[0])
+            or waveform.shape[1] not in (1, 2) or not waveform.shape[-1]):
+        raise ValueError("SelfLift audio lock expects nonempty mono or stereo audio and a matching batch")
+    rate = audio_vae.audio_sample_rate
+    hop = getattr(getattr(audio_vae, "first_stage_model", None), "samples_per_latent", None)
+    if rate != 32000 or hop != 800:
+        raise ValueError("SelfLift audio lock requires the MiniMax H3 audio VAE")
+    if audio["sample_rate"] != rate:
+        waveform = comfy.audio.resample(waveform, audio["sample_rate"], rate)
+    samples = target.shape[-1] * hop
+    if waveform.shape[-1] > samples:
+        raise ValueError("SelfLift audio lock: target video is shorter than the input recording")
+    waveform = waveform.expand(target.shape[0], 2, -1)
+    waveform = torch.nn.functional.pad(waveform, (0, samples - waveform.shape[-1]))
+    encoded = audio_vae.encode(waveform.movedim(1, -1))
+    if encoded.shape != target.shape:
+        raise ValueError("SelfLift audio lock: encoded audio does not match the target timeline")
+
+    video_input, _ = _split_noise_mask(av_latent)
+    video_mask = _validate_latent_input(video_input)
+    if video_mask is None:
+        video_mask = video.new_ones((video.shape[0], 1, 1, *video.shape[-2:]))
+    result = av_latent.copy()
+    result["samples"] = _pack([video, encoded.to(video.device)], True)
+    result["noise_mask"] = _pack([video_mask, encoded.new_zeros((1, 1, 1, 1))], True)
+    return result
+
+
+class SelfLiftH3AudioLock:
+    """Compatibility for workflows saved before the main sampler gained audio modes."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"av_latent": ("LATENT",), "audio": ("AUDIO",), "audio_vae": ("VAE",)}}
+
+    RETURN_TYPES = ("LATENT",)
+    FUNCTION = "lock"
+    CATEGORY = "selflift"
+
+    def lock(self, av_latent, audio, audio_vae):
+        return (_lock_target_audio(av_latent, audio, audio_vae),)
+
+
 NODE_CLASS_MAPPINGS = {
     "SelfLiftH3Sampler": SelfLiftH3Sampler,
+    "SelfLiftH3AudioLock": SelfLiftH3AudioLock,
     "SelfLiftImageSampler": SelfLiftImageSampler,
     "SelfLiftH3TST": SelfLiftH3TST,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "SelfLiftH3Sampler": "selflift-Fish",
+    "SelfLiftH3AudioLock": "SelfLift H3 Lock Target Audio",
     "SelfLiftImageSampler": "SelfLift Progressive Sampler (Image)",
     "SelfLiftH3TST": "H3 Temporal State Transport (TST)",
 }

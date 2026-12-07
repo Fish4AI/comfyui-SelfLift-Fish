@@ -6,7 +6,7 @@
 
 [English](README.md) · [参数说明](docs/SETTINGS.md) · [实测详情](docs/BENCHMARKS.md) · [来源与致谢](NOTICE.md)
 
-**v0.1.3 新增 LCM 采样。**在 KSamplerSelect 选 `lcm` 即可使用两阶段 H3 采样，也支持音频参考。需要同时使用潜变量噪声遮罩和高分辨率分块时，选择 LCM 搭配 Global stream。现有 Euler 工作流无需新增设置。[参数说明](docs/SETTINGS.md)
+**v0.1.4 新增目标音频对口型，Global stream 支持 W4A8/W6A8，并加速兼容 INT8 模型的第二阶段采样。** [参数说明](docs/SETTINGS.md)
 
 ## 能带来什么
 

@@ -4,7 +4,7 @@ import { app } from "../../scripts/app.js";
 const LABELS = {
     model: "Model", positive: "Positive", negative: "Negative",
     vae: "Video VAE", latent_image: "Target AV latent",
-    sampler: "Sampler (Euler)", sigmas: "Sigma schedule",
+    sampler: "Sampler (Euler / LCM)", sigmas: "Sigma schedule",
     model_hires: "Stage 2 model (optional)",
     seed: "Seed", control_after_generate: "Seed behavior",
     cfg: "cfg", transition_step: "Low-resolution steps",
@@ -14,6 +14,7 @@ const LABELS = {
     upscaler_unload: "Unload upscaler", highres_tiling_mode: "Memory-saving mode",
     highres_token_chunk: "Token chunk size",
     highres_weight_cache_gb: "Weight cache budget (GiB)",
+    target_audio: "Target audio (lip sync)", audio_vae: "Audio VAE",
 };
 const ADVANCED = new Set([
     "cfg", "rho", "w_min", "w_max", "upscaler_unload",
@@ -53,8 +54,9 @@ function refresh(node, resize = true) {
     const toggle = node.widgets?.find(w => w.name === "Advanced settings");
     if (toggle) toggle.label = "Advanced settings" + (!node.showAdvanced && statuses.length ? ` · ${statuses.join(" · ")}` : "");
     for (const w of node.widgets ?? []) {
-        if (!LABELS[w.name]) continue;
-        w.label = LABELS[w.name];
+        const legacyAudioMode = w.name === "audio_mode";
+        if (!LABELS[w.name] && !legacyAudioMode) continue;
+        if (LABELS[w.name]) w.label = LABELS[w.name];
         if (TOOLTIPS[w.name]) w.options.tooltip = TOOLTIPS[w.name];
         if (w.name === "upscaler_model") w.options.tooltip = state.upscaler === "none"
             ? "None disables the learned latent upscaler. Enable Pixel correction coverage and a positive maximum correction strength in Advanced settings. This route requires VAE decoding and re-encoding. Selecting None expands Advanced settings without changing parameter values."
@@ -72,7 +74,7 @@ function refresh(node, resize = true) {
         const cacheInactive = w.name === "highres_weight_cache_gb" && state.mode !== "global_stream";
         // Also hide from legacy-canvas layout, which otherwise reserves blank
         // rows for advanced widgets even when their drawing is suppressed.
-        const hidden = !linked && (correctionInactive || memoryInactive || cacheInactive || (advanced && !node.showAdvanced));
+        const hidden = legacyAudioMode || (!linked && (correctionInactive || memoryInactive || cacheInactive || (advanced && !node.showAdvanced)));
         if ("hidden" in w) w.hidden = hidden;
         else {
             const original = originalVisibility.get(w);
@@ -106,7 +108,7 @@ function install(node) {
     // positional workflow values, widget names, or backend parameter mapping.
     const layoutWidgets = node.getLayoutWidgets;
     if (layoutWidgets) node.getLayoutWidgets = function (...args) {
-        const widgets = layoutWidgets.apply(this, args);
+        const widgets = layoutWidgets.apply(this, args).filter(w => w.name !== "audio_mode");
         return [
             ...widgets.filter(w => w !== toggle && !ADVANCED.has(w.name)),
             ...widgets.filter(w => w === toggle),

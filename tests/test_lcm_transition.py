@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -29,6 +30,62 @@ class ToyFlow:
 
 
 class LCMTransitionTests(unittest.TestCase):
+    def test_target_audio_connection_enables_lock_independent_of_legacy_mode(self):
+        node = nodes.SelfLiftH3Sampler()
+        latent, locked, audio, audio_vae = object(), object(), object(), object()
+        args = (None, [], [], None, latent, None, None, 99, 1.0, 6, .7, 0.0, .5, 1., "test.safetensors")
+        with patch.object(nodes, "_lock_target_audio", return_value=locked) as lock, \
+             patch.object(nodes, "progressive_sample", side_effect=lambda *a, **_: a[4]) as sample:
+            self.assertEqual(node.sample(*args), (latent,))
+            reference = [[None, {"minimax_refs": [{"audio_latent": audio}]}]]
+            reference_args = (args[0], reference, *args[2:])
+            self.assertEqual(node.sample(*reference_args), (latent,))
+            self.assertTrue(sample.call_args.kwargs["audio_transition_sync"])
+            self.assertEqual(node.sample(*args, audio_vae=audio_vae), (latent,))
+            self.assertEqual(node.sample(*args, audio_mode="lock_target"), (latent,))
+            lock.assert_not_called()
+            self.assertEqual(node.sample(*args, audio_mode="reference", target_audio=audio, audio_vae=audio_vae),
+                             (locked,))
+            lock.assert_called_once_with(latent, audio, audio_vae)
+            with self.assertRaisesRegex(ValueError, "connect the H3 Audio VAE"):
+                node.sample(*args, target_audio=audio)
+
+        self.assertEqual(node.check_lazy_status(audio_vae=None), [])
+        self.assertEqual(node.check_lazy_status(target_audio=None, audio_vae=None), ["target_audio"])
+        self.assertEqual(node.check_lazy_status(target_audio=audio, audio_vae=None), ["audio_vae"])
+
+    def test_target_audio_lock_encodes_the_source_and_pads_only_the_tail(self):
+        video = torch.zeros(1, 24, 2, 4, 6)
+        target = torch.zeros(1, 32, 2, 3)
+        clean = torch.ones_like(target)
+        recording = torch.full((1, 1, 1600), .25)
+
+        def encode(waveform):
+            self.assertEqual(tuple(waveform.shape), (1, 2400, 2))
+            torch.testing.assert_close(waveform[:, :1600], recording.movedim(1, -1).expand(-1, -1, 2))
+            self.assertEqual(waveform[:, 1600:].count_nonzero().item(), 0)
+            return clean
+
+        vae = SimpleNamespace(audio_sample_rate=32000, first_stage_model=SimpleNamespace(samples_per_latent=800),
+                              encode=encode)
+        source = {"samples": nodes._pack([video, target], True)}
+        locked, = nodes.SelfLiftH3AudioLock().lock(source, {"waveform": recording, "sample_rate": 32000}, vae)
+        video_input, audio_locked = nodes._split_noise_mask(locked)
+        self.assertTrue(audio_locked)
+        self.assertIsNone(video_input["noise_mask"])
+        torch.testing.assert_close(locked["samples"].unbind()[1], clean, rtol=0, atol=0)
+        self.assertNotIn("noise_mask", source)
+
+    def test_native_masks_expand_to_both_video_grids_without_altering_audio(self):
+        audio = torch.zeros(1, 32, 2, 11)
+        for height, width in ((4, 6), (6, 8)):
+            video = torch.zeros(1, 24, 2, height, width)
+            v, a = nodes._audio_lock_mask(nodes._pack([video, audio], True)).unbind()
+            torch.testing.assert_close(comfy.sampler_helpers.prepare_mask(v, video.shape, video.device),
+                                       torch.ones_like(video), rtol=0, atol=0)
+            torch.testing.assert_close(comfy.sampler_helpers.prepare_mask(a, audio.shape, audio.device),
+                                       torch.zeros_like(audio), rtol=0, atol=0)
+
     def test_split_uses_one_standard_generator(self):
         seed = 99
         initial = torch.linspace(-1, 1, 40).view(1, -1)
