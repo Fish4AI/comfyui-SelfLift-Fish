@@ -158,10 +158,10 @@ class WorkflowTests(unittest.TestCase):
     def test_v010_inputs_order_defaults_and_call_signature(self):
         expected = json.loads((ROOT / 'tests/fixtures/h3_v010_contract.json').read_text())
         actual = workflow_contract((ROOT / 'nodes.py').read_text(encoding='utf-8'))
-        added = ['audio_mode', 'target_audio', 'audio_vae']
+        added = ['audio_mode', 'target_audio', 'audio_vae', 'upscaler_sharpness']
         self.assertEqual(actual['input_order']['optional'][-len(added):], added)
         self.assertEqual(actual['sample_args'][-len(added):], added)
-        self.assertEqual(actual['sample_defaults'][-len(added):], ["'reference'", 'None', 'None'])
+        self.assertEqual(actual['sample_defaults'][-len(added):], ["'reference'", 'None', 'None', '1'])
         self.assertEqual(actual['inputs']['optional']['audio_mode'][1]['default'], 'reference')
         for name in added:
             del actual['inputs']['optional'][name]

@@ -5,6 +5,7 @@ Run with ComfyUI's Python and --comfy-root PATH. No model download or service.
 import argparse
 from contextlib import contextmanager
 import importlib
+import inspect
 from pathlib import Path
 import sys
 import types
@@ -26,7 +27,29 @@ global_tiling=importlib.import_module(pkg.__name__+'.h3_global_tiling')
 prepared=importlib.import_module(pkg.__name__+'.h3_prepared_weights')
 
 class BudgetTests(unittest.TestCase):
-    def test_low_stage_without_references_is_untouched(self):
+    def test_low_stage_routes_by_video_grid_without_changing_small_jobs(self):
+        model=types.SimpleNamespace(load_device=torch.device('cuda:0'))
+        props=types.SimpleNamespace(total_memory=16303*2**20)
+        choose=global_tiling.low_stage_model
+        with patch.object(torch.cuda,'get_device_properties',return_value=props) as query, \
+             patch.object(global_tiling,'prepared_native_model') as native:
+            for shape in ((1,24,37,28,50),(1,24,107,34,60)):
+                choose(model,shape,4)
+                native.assert_called_with(model,4)
+            big=(1,24,107,48,84)
+            for requested, expected in ((4,2),(1,1),(0,0)):
+                choose(model,big,requested)
+                native.assert_called_with(model,expected,token_only=True)
+            props.total_memory=48*2**30
+            choose(model,big,4)
+            native.assert_called_with(model,4)
+            model.load_device=torch.device('cpu')
+            query.reset_mock()
+            choose(model,big,4)
+            native.assert_called_with(model,4)
+            query.assert_not_called()
+
+    def test_low_stage_without_references_cpu_is_untouched(self):
         options={'original':object()}
         class Executor:
             def __call__(self,streams,timestep,context,opts,**kwargs):
@@ -36,6 +59,25 @@ class BudgetTests(unittest.TestCase):
         with patch.object(prepared,'weight_cache_budget',side_effect=AssertionError('must not run')):
             self.assertIs(global_tiling._native_forward_reuse(Executor(),streams,None,None,options,
                 base_model_ref=lambda:None,weight_cache_gb=4,minimax_payload={}),streams)
+
+    def test_low_stage_without_references_cuda_budget_only(self):
+        options={'original':object()}
+        streams=[types.SimpleNamespace(device=torch.device('cuda'))]
+        base=types.SimpleNamespace(current_patcher=object())
+        memory=importlib.import_module(pkg.__name__+'.h3_memory')
+        with patch.object(memory,'trim_workspace_cache') as trim, \
+             patch.object(prepared,'weight_cache_budget') as budget:
+            def execute(xs,t,c,opts,**kwargs):
+                self.assertIs(opts,options)
+                self.assertEqual(kwargs,{'minimax_payload':{}})
+                self.assertEqual(budget.return_value.__enter__.call_count, int(limit>0))
+                return xs
+            for limit in (0,4):
+                self.assertIs(global_tiling._native_forward_reuse(execute,streams,None,None,options,
+                    base_model_ref=lambda:base,weight_cache_gb=limit,minimax_payload={}),streams)
+            trim.assert_called_once_with(streams[0].device)
+            budget.assert_called_once_with(base.current_patcher,4)
+            budget.return_value.__exit__.assert_called_once()
 
     def test_cap_headroom_disabled_and_cpu(self):
         device=torch.device('cuda')
@@ -114,7 +156,10 @@ class InputReuseTests(unittest.TestCase):
             block.attn.qkv_proj.pre_quant_scale=torch.linspace(.8,1.2,64,device='cuda',dtype=torch.bfloat16)
             for ratio in (.1,0.):
                 for cap in (0,8192,256*2**20):
-                    patches=[SparseAttnPatch(1.3,ratio,False,1.,0.,0,set(),'exact_kv_and_rows',0,False) for _ in range(2)]
+                    extra = {'spark_attn': False} if 'spark_attn' in inspect.signature(SparseAttnPatch).parameters else {}
+                    patches=[SparseAttnPatch(1.3,ratio,False,sigma_start=1.,sigma_end=0.,
+                        min_tokens=0,dense_blocks=set(),sink_conditioning='exact_kv_and_rows',
+                        extra_tokens=0,verbose=False,**extra) for _ in range(2)]
                     for step in range(2):
                         outputs=[];counts=[]
                         for i,budget in enumerate((0,cap)):

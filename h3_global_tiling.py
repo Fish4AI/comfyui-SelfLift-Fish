@@ -327,31 +327,83 @@ def _prepared_native_block(block, previous, args, extra):
         return previous(args,extra) if previous is not None else extra["original_block"](args)
 
 
+def _low_token_block(block, spec, index, args, extra):
+    """Keep native QKV producer length, head count, and full dense queries."""
+    patch, native = spec
+    x = args["img"]
+    rope = args["rope_freqs"]
+    opts = args["transformer_options"]
+    size = native.PRODUCER_CHUNK
+    if native.h3_eligible(block.attn, x, rope, opts, patch, index):
+        out = _sparse_block(block, x, args["t_emb"], args["mod_segments"],
+                            rope, opts, size, spec, index)
+    else:
+        out = _native_attention_chunked_mlp(block, x, args["t_emb"], args["mod_segments"],
+                                             rope, opts, size)
+    return {"img": out}
+
+
 def _native_forward_reuse(executor, streams, timestep, context, transformer_options,
-                          *, base_model_ref, weight_cache_gb, **kwargs):
-    """Keep native low-stage math while managing reference workloads' memory."""
-    if not (kwargs.get("minimax_payload") or {}).get("refs"):
-        return executor(streams,timestep,context,transformer_options,**kwargs)
+                          *, base_model_ref, weight_cache_gb, token_only=False, **kwargs):
+    """Budget native weights before dense steps can fill the sparse workspace."""
     from .h3_memory import trim_workspace_cache
     from .h3_prepared_weights import weight_cache_budget
+    base=base_model_ref()
+    if not token_only and not (kwargs.get("minimax_payload") or {}).get("refs"):
+        # No block replacements here. Keep the native attention and LoRA path.
+        if not weight_cache_gb or streams[0].device.type != "cuda":
+            return executor(streams,timestep,context,transformer_options,**kwargs)
+        trim_workspace_cache(streams[0].device)
+        with weight_cache_budget(getattr(base,"current_patcher",None),weight_cache_gb):
+            return executor(streams,timestep,context,transformer_options,**kwargs)
     trim_workspace_cache(streams[0].device)
     network=executor.class_obj
     options=comfy.patcher_extension.copy_nested_dicts(transformer_options)
+    specs = _sparse_specs(network, options) if token_only else {}
     dit=options.setdefault("patches_replace",{}).setdefault("dit",{})
     for index,block in enumerate(network.blocks):
         key=("double_block",index)
-        dit[key]=partial(_prepared_native_block,block,dit.get(key))
-    base=base_model_ref()
+        previous = dit.get(key)
+        if index in specs:
+            patch, native = specs[index]
+            # Reordered token layouts must stay with their original producer.
+            if (not getattr(patch, "spark_attn", False)
+                    and patch.sink_conditioning != "text_and_audio"
+                    and getattr(native, "PRODUCER_CHUNK", 0) == 4096):
+                previous = partial(_low_token_block, block, specs[index], index)
+        dit[key]=partial(_prepared_native_block,block,previous)
     with weight_cache_budget(getattr(base,"current_patcher",None),weight_cache_gb):
         return executor(streams,timestep,context,options,**kwargs)
 
 
-def prepared_native_model(model, weight_cache_gb=4.):
+def low_stage_model(model, low_shape, weight_cache_gb):
+    """Choose once per sampling run, never midway through sparse statistics.
+
+    H3 video patches are 1x2x2. Count video alone as a lower bound.
+    """
+    device = torch.device(model.load_device)
+    if device.type == "cuda" and len(low_shape) == 5:
+        b, _, frames, height, width = low_shape
+        tokens = b * frames * (height // 2) * (width // 2)
+        # Conservative routing heuristic, not an allocator size prediction.
+        # At 16 GiB keep 13k/55k clips native and chunk the 108k case.
+        capacity = torch.cuda.get_device_properties(device).total_memory
+        threshold = max(32768, round(capacity / 2**30) * 4096)
+        if tokens >= threshold:
+            # Reserve extra space for the dense-to-sparse switch. Preserve 0 (auto).
+            budget = min(weight_cache_gb, 2.) if capacity <= 17 * 2**30 else weight_cache_gb
+            logging.info("[SelfLift plan] low_resolution token_only video_tokens=%d threshold=%d weight_cap=%.2f GiB",
+                         tokens, threshold, budget)
+            return prepared_native_model(model, budget, token_only=True)
+    return prepared_native_model(model, weight_cache_gb)
+
+
+def prepared_native_model(model, weight_cache_gb=4., *, token_only=False):
     """Limit weight residency and repeat LoRA preparation, without head tiling."""
     patched=model.clone()
     patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL,
         "selflift_native_weight_reuse",partial(_native_forward_reuse,
-            base_model_ref=weakref.ref(model.model),weight_cache_gb=weight_cache_gb))
+            base_model_ref=weakref.ref(model.model),weight_cache_gb=weight_cache_gb,token_only=token_only))
     return patched
 
 

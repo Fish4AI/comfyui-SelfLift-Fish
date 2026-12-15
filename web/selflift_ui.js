@@ -15,6 +15,7 @@ const LABELS = {
     highres_token_chunk: "Token chunk size",
     highres_weight_cache_gb: "Weight cache budget (GiB)",
     target_audio: "Target audio (lip sync)", audio_vae: "Audio VAE",
+    upscaler_sharpness: "Sharpness (2D)",
 };
 const ADVANCED = new Set([
     "cfg", "rho", "w_min", "w_max", "upscaler_unload",
@@ -74,7 +75,8 @@ function refresh(node, resize = true) {
         const cacheInactive = w.name === "highres_weight_cache_gb" && state.mode !== "global_stream";
         // Also hide from legacy-canvas layout, which otherwise reserves blank
         // rows for advanced widgets even when their drawing is suppressed.
-        const hidden = legacyAudioMode || (!linked && (correctionInactive || memoryInactive || cacheInactive || (advanced && !node.showAdvanced)));
+        const sharpnessInactive = w.name === "upscaler_sharpness" && !/2d_conv_v1/i.test(state.upscaler);
+        const hidden = legacyAudioMode || (!linked && (sharpnessInactive || correctionInactive || memoryInactive || cacheInactive || (advanced && !node.showAdvanced)));
         if ("hidden" in w) w.hidden = hidden;
         else {
             const original = originalVisibility.get(w);
@@ -110,7 +112,8 @@ function install(node) {
     if (layoutWidgets) node.getLayoutWidgets = function (...args) {
         const widgets = layoutWidgets.apply(this, args).filter(w => w.name !== "audio_mode");
         return [
-            ...widgets.filter(w => w !== toggle && !ADVANCED.has(w.name)),
+            ...widgets.filter(w => w !== toggle && !ADVANCED.has(w.name) && w.name !== "upscaler_sharpness")
+                .flatMap(w => w.name === "upscaler_model" ? [w, ...widgets.filter(item => item.name === "upscaler_sharpness")] : [w]),
             ...widgets.filter(w => w === toggle),
             ...widgets.filter(w => ADVANCED.has(w.name)),
         ];

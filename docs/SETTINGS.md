@@ -8,7 +8,8 @@
 | Low-resolution steps | `transition_step` | Number of early low-resolution evaluations, not total steps. Six of ten normally leaves four target-resolution steps. Audio references add one joint transition evaluation (6 + 5); image-only references retain 6 + 4. Increasing it usually reduces work but leaves less target-resolution refinement. Must be less than upstream total steps. |
 | Low-resolution scale | `lowres_scale` | Width and height fraction. 0.60 means about 36% of video spatial positions after rounding; duration stays unchanged. Smaller can lose small details and is not a guaranteed proportional compute reduction. |
 | Upscaler model | `upscaler_model` | Learned latent lift at the transition. Changing weights changes reconstruction and performance. None requires a usable pixel-correction route. |
-| Stage 2 memory saving | `highres_tiling` | Enables the selected target-resolution memory path. Mode/chunk/cache are inactive when off. |
+| Sharpness (2D) | `upscaler_sharpness` | Select the [MiniMax H3 2D conv v1](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler) checkpoint with its original filename to show this control. Tier 1 (default) favors fidelity. Higher tiers sharpen edges and can shift colors. Tier 6 is the sharpest. 3D models ignore this setting. |
+| Stage 2 memory saving | `highres_tiling` | Global stream also chunks large first-stage video grids on CUDA when both stages use the same model. The first stage keeps all attention heads together. Mode/chunk/cache are inactive when off. |
 
 The total sigma schedule, duration, output dimensions and sparse-attention mode
 remain upstream controls. No duplicate total-step or resolution controls are
@@ -40,7 +41,7 @@ match the previous release bit for bit. [Test results](AUDIO_REFERENCE_UPDATE.md
 | Unload upscaler | On | Releases upscaler residency after the lift. Recommended for the tested 16 GB system. |
 | Memory-saving mode | Global stream | Recommended native sparse path; Global is the broader compatibility alternative. |
 | Token chunk size | 4096 | Projection/MLP batches, also input/output batches in Global stream. Smaller generally reduces intermediate demand but adds overhead. It is not an attention window, spatial crop or frame count. It does not set the upscaler's temporal window. |
-| Weight cache budget (GiB) | 4 | DynamicVRAM model-weight residency budget for Global stream. Not a total-VRAM or RAM limit. Too little can increase transfers; too much can crowd workspace. 0 retains automatic policy, not zero caching. |
+| Weight cache budget (GiB) | 4 | Global stream applies this DynamicVRAM weight budget in both stages. On a 16 GiB GPU, large first stages (65,536+ video tokens) cap it at 2 GiB when using the same model. Stage 2 keeps your setting. Set 0 for automatic caching. |
 
 Advanced settings default to collapsed, including after loading workflows.
 Collapsing does not reset values. The button reports non-default cfg, active

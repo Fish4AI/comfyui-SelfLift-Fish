@@ -169,6 +169,41 @@ Their observed peaks are not complete-run peaks. Shared GPU memory includes
 mapped/staged allocations and is not a direct measurement of paging or PCIe
 traffic.
 
+## First-stage memory update (2026-12-15)
+
+RTX 5070 Ti 16 GB, Handtie Turbo INT8, LCM / beta57, nine total
+steps (six low-resolution and three high-resolution), scale 0.70,
+sol-attn tau 1.0, Global stream, 4096 tokens and 4 GiB weight cache.
+No image or audio references. The short-video runs used the 2D v1 upscaler.
+
+| Run | First-stage total (s) | First-stage step 3 (s) | Full workflow (s) |
+| --- | ---: | ---: | ---: |
+| 5s, 1152 × 640, normal earlier run | 32.12 | 8.03 | 74.97 |
+| Before fix, stalled run 1 | 496.74 | 185.46 | 539.43 |
+| Before fix, stalled run 2 | 464.31 | 165.98 | 505.57 |
+| Short-video cache fix, run 1 | 24.62 | 3.64 | 64.27 |
+| Short-video cache fix, run 2 | 20.76 | 3.72 | 55.79 |
+| Short-video cache fix, run 3 | 20.82 | 3.71 | 54.98 |
+
+The after-fix runs were consecutive, using seeds 80, 81 and 82. Seed 80
+also had a pre-fix run. Its decoded 124-frame comparison gave SSIM 0.933;
+the outputs are not bitwise identical. Sampling settings and model precision
+were retained. This is recovery from abnormal stalls, not a universal
+ninefold speedup for normally running workflows.
+
+For a 15s, 1920 × 1088 workflow the first stage contained 109,789 packed
+tokens. A separately tested large-stage path used the original Handtie
+INT8 block weights and kept all attention heads together. Additional peak
+PyTorch allocation per block fell from 6.34 to 5.16 GiB on the first sparse
+evaluation and from 6.26 to 5.16 GiB on the next sparse evaluation.
+Dense, initial sparse and subsequent sparse outputs matched the native block
+elementwise in that test, including the sparse statistics. Dense peak
+allocation was essentially unchanged. This is a single-block comparison
+with diagnostic inputs; it is not an end-to-end speed or video-quality
+measurement. The large-stage path also reduces the weight-cache ceiling
+on 16 GiB GPUs from 4 to 2 GiB by default. Actual memory and speed depend
+on the runtime state.
+
 ## Reproducing a comparison
 
 1. Record GPU, VRAM, host RAM, driver, PyTorch/CUDA/cuDNN, ComfyUI revision,

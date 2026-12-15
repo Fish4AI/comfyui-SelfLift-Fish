@@ -428,8 +428,13 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     low_anchor = low_video
     video_anchor = source_video
     low_latent = _pack([low_video] + audio_streams, nested)
-    low_base = (h3_global_tiling.prepared_native_model(model, highres_weight_cache_gb)
-                if highres_tiling and highres_tiling_mode == "global_stream" else model)
+    low_base = model
+    if highres_tiling and highres_tiling_mode == "global_stream":
+        if hires_base is model:
+            low_base = h3_global_tiling.low_stage_model(model, low_shape, highres_weight_cache_gb)
+        else:
+            # A separate high-stage model can have different patches or LoRAs.
+            low_base = h3_global_tiling.prepared_native_model(model, highres_weight_cache_gb)
     low_model = masked_model(low_base, low_anchor, m_low)
     high_model = masked_model(high_model, video_anchor, m_full)
     del source_video, low_video
@@ -654,6 +659,8 @@ class SelfLiftH3Sampler:
             "audio_mode": (["reference", "lock_target"], {"default": "reference"}),
             "target_audio": ("AUDIO", {"lazy": True, "tooltip": "Connect a recording or separated vocals to automatically lock the target timeline for lip sync. Leave this empty for ordinary sampling or upstream audio references."}),
             "audio_vae": ("VAE", {"lazy": True, "tooltip": "MiniMax H3 audio VAE. Used only when Target audio is connected."}),
+            "upscaler_sharpness": ("INT", {"default": 1, "min": 1, "max": 6, "step": 1,
+                "tooltip": "MiniMax H3 2D v1 only. 1 preserves the original appearance best. Higher tiers sharpen details and may shift colors. 6 is the sharpest."}),
         }}
 
     RETURN_TYPES = ("LATENT",)
@@ -677,7 +684,8 @@ class SelfLiftH3Sampler:
     def sample(self, model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
                transition_step, lowres_scale, rho, w_min, w_max, upscaler_model, model_hires=None, highres_tiling=False,
                upscaler_unload=True, highres_tiling_mode="global_stream", highres_token_chunk=4096,
-               highres_weight_cache_gb=4., audio_mode="reference", target_audio=None, audio_vae=None):
+               highres_weight_cache_gb=4., audio_mode="reference", target_audio=None, audio_vae=None,
+               upscaler_sharpness=1):
         if rho == 0.0 and upscaler_model == "none":
             raise ValueError(
                 "SelfLift H3: rho=0 with upscaler_model=none disables both SelfLift-zero correction "
@@ -687,7 +695,8 @@ class SelfLiftH3Sampler:
         if upscaler_model != "none":
             if rho > 0.0 and w_max > 0.0:
                 logging.warning("SelfLift H3: rho > 0 with an external upscaler is a hybrid experiment; select upscaler_model=none to test the paper's SelfLift-zero direct route")
-            lifter = lambda z, hw: h3_upscaler.learned_latent_lift(z, hw, upscaler_model, force_unload=upscaler_unload)
+            lifter = lambda z, hw: h3_upscaler.learned_latent_lift(
+                z, hw, upscaler_model, force_unload=upscaler_unload, sharpness=upscaler_sharpness)
         if target_audio is not None:
             if audio_vae is None:
                 raise ValueError("SelfLift H3: connect the H3 Audio VAE when locking Target audio")

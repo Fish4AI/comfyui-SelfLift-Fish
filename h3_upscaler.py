@@ -1,4 +1,4 @@
-"""Learned latent-space lifter for MiniMax H3 (3D-conv upscaler).
+"""Learned latent-space lifter for MiniMax H3 (2D and 3D upscalers).
 
 Bundles the inference architecture of the Minimax H3 Latent Upscaler
 (LBH-123-AI/Minimax_h3_latent_Upscaler, architecture drawing on the LTX 2.3
@@ -92,12 +92,12 @@ class AttnBlock3D(nn.Module):
 
 
 class ResBlockEmb3D(nn.Module):
-    def __init__(self, channels, emb_channels, dropout=0, out_channels=None):
+    def __init__(self, channels, emb_channels, dropout=0, out_channels=None, conv=UpscalerConv3d):
         super().__init__()
         self.out_channels = out_channels or channels
         self.in_layers = nn.Sequential(
             _normalization(channels), nn.SiLU(),
-            UpscalerConv3d(channels, self.out_channels, 3, padding=1),
+            conv(channels, self.out_channels, 3, padding=1),
         )
         self.emb_layers = nn.Sequential(
             nn.SiLU(), nn.Linear(emb_channels, 2 * self.out_channels),
@@ -105,10 +105,10 @@ class ResBlockEmb3D(nn.Module):
         self.out_norm = _normalization(self.out_channels)
         self.out_layers = nn.Sequential(
             nn.SiLU(), nn.Dropout(p=dropout),
-            _zero_module(UpscalerConv3d(self.out_channels, self.out_channels, 3, padding=1)),
+            _zero_module(conv(self.out_channels, self.out_channels, 3, padding=1)),
         )
         self.skip = (
-            UpscalerConv3d(channels, self.out_channels, 1)
+            conv(channels, self.out_channels, 1)
             if self.out_channels != channels else nn.Identity()
         )
 
@@ -124,15 +124,15 @@ class ResBlockEmb3D(nn.Module):
 
 
 class TemporalConv(nn.Module):
-    def __init__(self, channels, kernel_size=5):
+    def __init__(self, channels, kernel_size=5, conv=UpscalerConv3d):
         super().__init__()
         padding = kernel_size // 2
         self.norm = _normalization(channels)
-        self.dwconv = UpscalerConv3d(channels, channels,
+        self.dwconv = conv(channels, channels,
                                 kernel_size=(kernel_size, 1, 1),
                                 padding=(padding, 0, 0),
                                 groups=channels)
-        self.pwconv = UpscalerConv3d(channels, channels, kernel_size=1)
+        self.pwconv = conv(channels, channels, kernel_size=1)
         nn.init.zeros_(self.pwconv.weight)
         nn.init.zeros_(self.pwconv.bias)
 
@@ -263,6 +263,83 @@ class LatentResizer3D(nn.Module):
         return self.conv_out(x)
 
 
+class ScaleTierEmbedding(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Sequential(nn.Linear(96, 128), nn.SiLU(), nn.Linear(128, 128))
+
+    def forward(self, scale_h, scale_w, tier):
+        weight = self.linear[0].weight
+        values = torch.tensor([scale_h, scale_w, tier - 1], device=weight.device, dtype=torch.float32)
+        frequencies = 2.0 ** torch.arange(16, device=weight.device, dtype=torch.float32)
+        phases = values[:, None] * frequencies
+        features = torch.cat((phases.sin(), phases.cos()), dim=1).reshape(1, 96)
+        return self.linear(features.to(weight.dtype))
+
+
+class LatentResizer2D(nn.Module):
+    """LBH-123-AI 2D v1. Spatial blocks operate on frames, temporal blocks on clips."""
+
+    def __init__(self):
+        super().__init__()
+        self.resizer = nn.Module()
+        spatial = self.resizer
+        spatial.embed = ScaleTierEmbedding()
+        spatial.conv_in = nn.Conv2d(24, 640, 3, padding=1)
+        spatial.in_blocks = nn.ModuleList(ResBlockEmb3D(640, 128, conv=nn.Conv2d) for _ in range(12))
+        spatial.out_blocks = nn.ModuleList(ResBlockEmb3D(640, 128, conv=nn.Conv2d) for _ in range(12))
+        spatial.norm_out = _normalization(640)
+        spatial.conv_out = nn.Conv2d(640, 24, 3, padding=1)
+        self.temporal_blocks = nn.ModuleList(TemporalConv(640, conv=nn.Conv3d) for _ in range(2))
+
+    @property
+    def conv_in(self):
+        return self.resizer.conv_in
+
+    def temporal_chunk_settings(self):
+        # Twelve temporal convolutions, each with a two-frame radius.
+        return 32, 24
+
+    def temporal_window_budget(self, length):
+        chunk, context = self.temporal_chunk_settings()
+        return min(length, chunk + 2 * context)
+
+    def _segment(self, video, size, tier):
+        batch, _, frames, height, width = video.shape
+        spatial = self.resizer
+        emb = spatial.embed(size[0] / height, size[1] / width, tier)
+        emb = emb.expand(batch * frames, -1)
+        x = spatial.conv_in(video.transpose(1, 2).flatten(0, 1))
+        for stage, blocks in enumerate((spatial.in_blocks, spatial.out_blocks)):
+            if stage == 1:
+                x = F.interpolate(x, size=size, mode="bilinear", align_corners=False)
+            temporal = self.temporal_blocks[stage]
+            for index, block in enumerate(blocks):
+                x = block(x, emb)
+                if index % 2 == 0:
+                    # 2D v1 normalizes each frame independently before temporal mixing.
+                    h = temporal.norm(x).unflatten(0, (batch, frames)).transpose(1, 2)
+                    h = temporal.pwconv(temporal.dwconv(F.silu(h)))
+                    x = x + h.transpose(1, 2).flatten(0, 1)
+                    del h
+        x = spatial.conv_out(F.silu(spatial.norm_out(x)))
+        return x.unflatten(0, (batch, frames)).transpose(1, 2)
+
+    def forward(self, x, size, tier):
+        if not isinstance(tier, int) or not 1 <= tier <= 6:
+            raise ValueError("SelfLift: 2D sharpness must be an integer from 1 to 6")
+        length = x.shape[2]
+        chunk, context = self.temporal_chunk_settings()
+        if length <= chunk:
+            return self._segment(x, size, tier)
+        result = x.new_empty((*x.shape[:3], *size))
+        for start, end, left, right in _temporal_windows(length, chunk, context):
+            window = self._segment(x[:, :, left:right].contiguous(), size, tier)
+            result[:, :, start:end] = window[:, :, start-left:end-left]
+            del window
+        return result
+
+
 _model_cache = {}
 
 
@@ -312,7 +389,7 @@ def _detect_arch(sd):
 
 
 def _normalize_checkpoint_dtype(state_dict):
-    weight = state_dict.get("conv_in.weight")
+    weight = state_dict.get("resizer.conv_in.weight", state_dict.get("conv_in.weight"))
     if weight is None:
         raise ValueError("SelfLift: upscaler checkpoint is missing conv_in.weight")
     dtype = weight.dtype
@@ -348,13 +425,18 @@ def _load_model(model_name, device):
         sd = {k[len("upscaler."):]: v for k, v in sd.items() if k.startswith("upscaler.")}
     sd = _normalize_checkpoint_dtype(sd)
 
-    cfg = _detect_arch(sd)
     with torch.device("meta"):
-        model = LatentResizer3D(
-            in_channels=cfg["in_channels"], in_blocks=cfg["in_blocks"], out_blocks=cfg["out_blocks"],
-            channels=cfg["channels"], dropout=cfg["dropout"], attn=cfg["attn"],
-            temporal_every=cfg["temporal_every"], temporal_kernel=cfg["temporal_kernel"],
-        )
+        if "resizer.conv_in.weight" in sd:
+            if sd["resizer.conv_in.weight"].shape != (640, 24, 3, 3):
+                raise ValueError("SelfLift: expected MiniMax H3 2D conv v1 weights")
+            model = LatentResizer2D()
+        else:
+            cfg = _detect_arch(sd)
+            model = LatentResizer3D(
+                in_channels=cfg["in_channels"], in_blocks=cfg["in_blocks"], out_blocks=cfg["out_blocks"],
+                channels=cfg["channels"], dropout=cfg["dropout"], attn=cfg["attn"],
+                temporal_every=cfg["temporal_every"], temporal_kernel=cfg["temporal_kernel"],
+            )
     model.load_state_dict(sd, strict=True, assign=True)
     model = model.eval().requires_grad_(False)
     patcher = comfy.model_patcher.CoreModelPatcher(
@@ -372,7 +454,7 @@ def _inference_memory_required(model, z0_low, out_hw):
     return feature_elements * model.conv_in.weight.element_size() * 8
 
 
-def learned_latent_lift(z0_low, out_hw, model_name, device=None, force_unload=False):
+def learned_latent_lift(z0_low, out_hw, model_name, device=None, force_unload=False, sharpness=1):
     """2D/3D learned upsample of the low-res clean endpoint to the target latent size.
 
     z0_low: [B, 24, T, h, w] H3 video latent in VAE space. Returns [B, 24, T, H, W].
@@ -393,24 +475,28 @@ def learned_latent_lift(z0_low, out_hw, model_name, device=None, force_unload=Fa
     memory_required = _inference_memory_required(model, z0_low, (H, W))
     length = z0_low.shape[2]
     chunk, overlap = model.temporal_chunk_settings()
-    identity = (H, W) == (h, w)
+    is_2d = isinstance(model, LatentResizer2D)
+    identity = not is_2d and (H, W) == (h, w)
     chunked = not identity and length > chunk
     windows = list(_temporal_windows(length, chunk, overlap)) if chunked else []
-    actual_window = max(end - start + 2 * overlap for _, _, start, end in windows) if chunked else length
+    padding = 0 if is_2d else 2 * overlap
+    actual_window = max((end - start + padding for _, _, start, end in windows), default=length)
     budget_window = model.temporal_window_budget(length)
+    if is_2d:
+        logging.info("[SelfLift upscaler] 2D v1 sharpness=%d/6 scale_h=%.4f scale_w=%.4f", sharpness, H/h, W/w)
     logging.info("[SelfLift upscaler] model=%s dtype=%s input=%s target_hw=%s "
-                 "spatial_lift=(%.4f, %.4f) scale_embedding=%.4f mode=%s "
+                 "spatial_lift=(%.4f, %.4f) mode=%s "
                  "chunk=%d overlap=%d windows=%d max_input_window=%d budget_window=%d "
                  "estimated_workspace=%.2f MiB",
                  model_name, model.conv_in.weight.dtype, tuple(z0_low.shape), (H, W),
-                 H / h, W / w, scale - 1.0, "identity" if identity else "chunked" if chunked else "full",
+                 H / h, W / w, "identity" if identity else "chunked" if chunked else "full",
                  chunk, overlap if chunked else 0, len(windows) if chunked else int(not identity),
                  actual_window if not identity else 0, budget_window, memory_required / 2**20)
     try:
         comfy.model_management.load_models_gpu([patcher], memory_required=memory_required)
         loaded = time.perf_counter()
         logging.info("[SelfLift upscaler] conv3d_workaround=%s load=%.3fs",
-                     bool(getattr(comfy.ops, "NVIDIA_MEMORY_CONV_BUG_WORKAROUND", False)
+                     bool(not is_2d and getattr(comfy.ops, "NVIDIA_MEMORY_CONV_BUG_WORKAROUND", False)
                           and device.type == "cuda" and torch.backends.cudnn.enabled
                           and model.conv_in.weight.dtype in (torch.float16, torch.bfloat16)),
                      loaded - started)
@@ -422,7 +508,10 @@ def learned_latent_lift(z0_low, out_hw, model_name, device=None, force_unload=Fa
         x = z0_low.to(device=device, dtype=dtype)
         with torch.no_grad():
             x = (x - mean) / std
-            out = model(x, scale=scale, target_size=(z0_low.shape[2], H, W))
+            if is_2d:
+                out = model(x, (H, W), sharpness)
+            else:
+                out = model(x, scale=scale, target_size=(z0_low.shape[2], H, W))
             out = (out * std + mean).float().to(comfy.model_management.intermediate_device())
         log_memory("upscaler end", device)
         logging.info("[SelfLift upscaler] compute_and_return=%.3fs (wall time)",

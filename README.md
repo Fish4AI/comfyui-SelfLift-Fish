@@ -6,7 +6,7 @@ A memory-saving MiniMax H3 sampler for ComfyUI, built on [facok/comfyui-SelfLift
 
 [中文](README_CN.md) · [Settings](docs/SETTINGS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Credits](NOTICE.md)
 
-**v0.1.4 — Target audio for lip sync, W4A8/W6A8 support in Global stream, and faster stage 2 on compatible INT8 checkpoints.** [Settings](docs/SETTINGS.md)
+**v0.1.5 — New 2D v1 latent upscaler with six sharpness levels, plus automatic first-stage memory management to reduce sampling stalls.** [Settings](docs/SETTINGS.md)
 
 ## Highlights
 
@@ -15,6 +15,7 @@ A memory-saving MiniMax H3 sampler for ComfyUI, built on [facok/comfyui-SelfLift
 - **Stable backgrounds:** fixes the swelling and displacement reproduced with spatial tiling in our tests.
 - **Attention acceleration retained:** supports native H3 SLA and sol-attn.
 - **Faster upscaling and reference generation**, without reducing reference resolution or sampling steps.
+- **2D v1 upscaler:** six sharpness levels, with existing 3D and LMS checkpoints still supported.
 - **Simple controls:** advanced settings collapse by default; existing SelfLift workflow parameters are retained.
 
 <p align="center"><img src="docs/assets/compact-node.png" alt="selflift-Fish node" width="480"></p>
@@ -34,6 +35,7 @@ Completed runs using RAM offloading; results depend on hardware and workflow.
 **Recorded improvements**
 - **2.0 MP:** a 10-second workflow went from **27m 50s to 12m 55s** across development versions. These were not controlled A/B runs.
 - **Latent upscaling:** **74.8 → 7.5 seconds** in an isolated upscaler test.
+- **First-stage stall fix (v0.1.5):** a 5-second, 1152 × 640 workflow that stalled at 506–539 seconds completed three consecutive runs in 55–64 seconds after the short-video cache fix. [Test details](docs/BENCHMARKS.md#first-stage-memory-update-2026-12-15)
 - **October 30 reference-image optimization:** **124.6 → 119.1 seconds (4.4% less time)** in a two-reference, 5.17-second video comparison; high-resolution sampling was **6.4% faster**. Excludes initial condition encoding and model loading.
 
 The October 30 reference optimization passed a deterministic full-video output comparison. The newer attention correction can change outputs; see [test conditions and limits](docs/BENCHMARKS.md#reference-image-update-2026-10-30).
