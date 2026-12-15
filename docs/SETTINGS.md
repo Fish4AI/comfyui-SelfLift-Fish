@@ -41,7 +41,7 @@ match the previous release bit for bit. [Test results](AUDIO_REFERENCE_UPDATE.md
 | Unload upscaler | On | Releases upscaler residency after the lift. Recommended for the tested 16 GB system. |
 | Memory-saving mode | Global stream | Recommended native sparse path; Global is the broader compatibility alternative. |
 | Token chunk size | 4096 | Projection/MLP batches, also input/output batches in Global stream. Smaller generally reduces intermediate demand but adds overhead. It is not an attention window, spatial crop or frame count. It does not set the upscaler's temporal window. |
-| Weight cache budget (GiB) | 4 | Global stream applies this DynamicVRAM weight budget in both stages. On a 16 GiB GPU, large first stages (65,536+ video tokens) cap it at 2 GiB when using the same model. Stage 2 keeps your setting. Set 0 for automatic caching. |
+| Weight cache budget (GiB) | 4 | Global stream treats this as a ceiling. On a 16 GiB GPU, stage 1 caps it at 2 GiB from 65,536 video tokens when both stages share the model. Stage 2 caps it at 1.5 GiB from 196,608 video tokens. Smaller user limits are preserved. Set 0 for automatic caching without either cap. |
 
 Advanced settings default to collapsed, including after loading workflows.
 Collapsing does not reset values. The button reports non-default cfg, active

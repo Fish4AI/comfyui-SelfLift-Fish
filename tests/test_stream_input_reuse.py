@@ -27,6 +27,21 @@ global_tiling=importlib.import_module(pkg.__name__+'.h3_global_tiling')
 prepared=importlib.import_module(pkg.__name__+'.h3_prepared_weights')
 
 class BudgetTests(unittest.TestCase):
+    def test_large_high_stage_preserves_auto_and_smaller_limits(self):
+        props=types.SimpleNamespace(total_memory=16303*2**20)
+        video=types.SimpleNamespace(device=torch.device("cuda"), ndim=5, shape=(1,24,107,68,120))
+        cap=global_tiling._high_stage_budget
+        with patch.object(torch.cuda,"get_device_properties",return_value=props):
+            for requested,expected in [(4,1.5),(1,1),(0,0)]:
+                self.assertEqual(cap(video,requested),expected)
+            video.shape=(1,24,72,68,120)
+            self.assertEqual(cap(video,4),4)
+            video.shape=(1,24,107,68,120)
+            props.total_memory=24*2**30
+            self.assertEqual(cap(video,4),4)
+            video.device=torch.device("cpu")
+            self.assertEqual(cap(video,4),4)
+
     def test_low_stage_routes_by_video_grid_without_changing_small_jobs(self):
         model=types.SimpleNamespace(load_device=torch.device('cuda:0'))
         props=types.SimpleNamespace(total_memory=16303*2**20)

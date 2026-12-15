@@ -287,6 +287,19 @@ def _block_replace(block, chunk_size, spec, index, use_stream, ram_state, args, 
                                   args["rope_freqs"], args["transformer_options"], chunk_size)}
 
 
+def _high_stage_budget(video, requested):
+    """Leave room for full-layout hidden states on large Global stream jobs."""
+    if requested <= 0 or video.device.type != "cuda" or video.ndim != 5:
+        return requested
+    b, _, frames, h, w = video.shape
+    tokens = b * frames * ((h + 1) // 2) * ((w + 1) // 2)
+    gib = round(torch.cuda.get_device_properties(video.device).total_memory / 2**30)
+    # Route by grid size, not fluctuating free memory during graph replay.
+    if tokens >= max(98304, gib * 12288):
+        return min(requested, 1.5)
+    return requested
+
+
 def _forward(executor, streams, timestep, context, transformer_options, minimax_payload=None,
              *, chunk_size=2048, use_ram=False, use_stream=False, base_model_ref=None, weight_cache_gb=4., **kwargs):
     network = executor.class_obj
@@ -306,7 +319,10 @@ def _forward(executor, streams, timestep, context, transformer_options, minimax_
         from .h3_output_chunking import output_chunking,trim_workspace_cache
         trim_workspace_cache(streams[0].device)
         base=base_model_ref() if base_model_ref is not None else None
-        budget=weight_cache_budget(getattr(base,"current_patcher",None),weight_cache_gb)
+        cap = _high_stage_budget(streams[0], weight_cache_gb)
+        if cap != weight_cache_gb:
+            logging.info("[SelfLift plan] high_resolution weight_cap=%.2f GiB (requested %.2f GiB)", cap, weight_cache_gb)
+        budget=weight_cache_budget(getattr(base,"current_patcher",None),cap)
         output_scope=output_chunking(network,chunk_size)
     try:
         with budget,output_scope:

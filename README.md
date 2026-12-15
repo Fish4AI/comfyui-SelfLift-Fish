@@ -6,7 +6,7 @@ A memory-saving MiniMax H3 sampler for ComfyUI, built on [facok/comfyui-SelfLift
 
 [中文](README_CN.md) · [Settings](docs/SETTINGS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Credits](NOTICE.md)
 
-**v0.1.5 — New 2D v1 latent upscaler with six sharpness levels, plus automatic first-stage memory management to reduce sampling stalls.** [Settings](docs/SETTINGS.md)
+**v0.1.6 — Automatic memory management for both sampling stages. Three consecutive 15-second, 1920 × 1088 videos completed in 12m 54s–13m 24s on 16 GB VRAM.** [Settings](docs/SETTINGS.md)
 
 ## Highlights
 
@@ -33,6 +33,7 @@ RTX 5070 Ti **16 GB** · **128 GB system RAM** · native INT8 H3 · Euler 10 ste
 Completed runs using RAM offloading; results depend on hardware and workflow.
 
 **Recorded improvements**
+- **Stage 2 stability (v0.1.6):** three consecutive 15-second, 1920 × 1088 runs with LCM and sol-attn completed without the previously observed stall. [Full test results](docs/BENCHMARKS.md#second-stage-memory-update-v016)
 - **2.0 MP:** a 10-second workflow went from **27m 50s to 12m 55s** across development versions. These were not controlled A/B runs.
 - **Latent upscaling:** **74.8 → 7.5 seconds** in an isolated upscaler test.
 - **First-stage stall fix (v0.1.5):** a 5-second, 1152 × 640 workflow that stalled at 506–539 seconds completed three consecutive runs in 55–64 seconds after the short-video cache fix. [Test details](docs/BENCHMARKS.md#first-stage-memory-update-2026-12-15)

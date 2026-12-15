@@ -204,6 +204,45 @@ measurement. The large-stage path also reduces the weight-cache ceiling
 on 16 GiB GPUs from 4 to 2 GiB by default. Actual memory and speed depend
 on the runtime state.
 
+## Second-stage memory update (v0.1.6)
+
+Three consecutive full-workflow runs on December 15, 2026, using the same
+ComfyUI process, with no manual cache clearing or restart between runs.
+The hardware was an RTX 5070 Ti (16 GB VRAM) with 128 GB system RAM.
+All runs used Handtie Turbo INT8, LCM / beta57, sol-attn tau 1.0, CFG 1,
+nine total steps (6 + 3), low-resolution scale 0.70, Global stream with
+a 4096-token chunk and eight-head groups, and the 2D v1 FP16 latent
+upscaler at sharpness tier 2. The UI weight-cache budget was 4 GiB.
+Each run used the same landscape prompt without reference images or audio,
+with a different seed. The second stage had 219,528 packed tokens.
+
+| Seed | Stage 1 (s) | Stage 2, step 1 (s) | Stage 2 total (s) | Complete workflow | Stage 2 GPU memory, median / observed max (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 81 | 339.440 | 134.195 | 364.401 | 13m 24s | 13,227 / 13,323 |
+| 82 | 318.620 | 133.375 | 362.753 | 12m 56s | 13,244 / 13,351 |
+| 83 | 317.853 | 133.057 | 361.707 | 12m 54s | 13,321 / 13,414 |
+
+All three outputs were 1920 × 1088, 362 frames at 24 fps (15.08 seconds
+of video), with H.264 video and AAC audio. Full audio/video decoding passed.
+The GPU power medians during stage 2 were 299, 300 and 300 W. GPU-wide
+memory and power were sampled every five seconds, so observed maxima
+are limited to the sampling intervals.
+
+The preceding v0.1.5 stalled run at the same duration and output resolution
+had 220,213 packed tokens in stage 2. It was interrupted after more than
+11 minutes in the first high-resolution step. GPU power during the stall
+was about 74 W and device-wide memory was about 15,419 MiB. An earlier
+successful run completed in 14m 05s. The new validation uses a different
+prompt from those older runs, so the comparison documents stability at
+similar sequence lengths. It does not establish a controlled speedup or
+pixel-identical output.
+
+The new Global stream policy caps the second-stage weight cache at 1.5 GiB
+for large video grids (196,608+ video tokens on a 16 GiB GPU). Smaller
+explicit budgets are honored. A budget of 0 retains automatic caching.
+Resolution, sparse attention, model precision and denoising steps are
+unchanged. The six cache-policy regression tests passed.
+
 ## Reproducing a comparison
 
 1. Record GPU, VRAM, host RAM, driver, PyTorch/CUDA/cuDNN, ComfyUI revision,
